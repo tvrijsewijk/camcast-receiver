@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<title>CamCast</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: sans-serif; }
+  video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+  #msg { position: absolute; left: 0; right: 0; bottom: 8%; text-align: center; color: #cfd8dc; font-size: 2.2vw; }
+</style>
+</head>
+<body>
+<video id="v" autoplay playsinline></video>
+<div id="msg">CamCast – wachten op camera…</div>
+<script>
+/*
+ * Ontvanger voor CamCast. Dezelfde pagina werkt op twee manieren:
+ *  - op een Chromecast (als eigen Cast-ontvanger): de telefoon en deze pagina wisselen het
+ *    WebRTC-aanbod en -antwoord uit via het Cast-berichtenkanaal;
+ *  - in een gewone browser, geopend vanaf de telefoon (http://<telefoon>:8080/rtc): het aanbod
+ *    gaat dan met een HTTP-verzoek naar de telefoon.
+ * In beide gevallen komt het beeld daarna rechtstreeks (WebRTC) van de telefoon.
+ */
+const NS = 'urn:x-cast:nl.camcast';
+const video = document.getElementById('v');
+const msg = document.getElementById('msg');
+const onCast = /CrKey/.test(navigator.userAgent);
+let pc = null;
+
+function say(text) { msg.textContent = text; msg.style.display = text ? 'block' : 'none'; }
+
+function gathered(conn, timeoutMs) {
+  return new Promise(resolve => {
+    if (conn.iceGatheringState === 'complete') return resolve();
+    const done = () => { conn.removeEventListener('icegatheringstatechange', check); resolve(); };
+    const check = () => { if (conn.iceGatheringState === 'complete') done(); };
+    conn.addEventListener('icegatheringstatechange', check);
+    setTimeout(done, timeoutMs);
+  });
+}
+
+async function makeOffer() {
+  if (pc) { try { pc.close(); } catch (e) {} }
+  pc = new RTCPeerConnection({ iceServers: [] });
+  const stream = new MediaStream();
+  const vt = pc.addTransceiver('video', { direction: 'recvonly' });
+  try { // H.264 eerst: dat decodeert elke Chromecast in hardware
+    const all = RTCRtpReceiver.getCapabilities('video').codecs;
+    const h264 = all.filter(c => c.mimeType === 'video/H264');
+    if (h264.length) vt.setCodecPreferences(h264.concat(all.filter(c => c.mimeType !== 'video/H264')));
+  } catch (err) {}
+  pc.addTransceiver('audio', { direction: 'recvonly' });
+  pc.ontrack = e => {
+    // zo min mogelijk buffer: liever een hapering dan achterlopen
+    try { e.receiver.playoutDelayHint = 0; } catch (err) {}
+    try { e.receiver.jitterBufferTarget = 0; } catch (err) {}
+    stream.addTrack(e.track);
+    video.srcObject = stream;
+    video.play().catch(() => {});
+  };
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connected') say('');
+    else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') say('Verbinding met de camera verbroken');
+  };
+  await pc.setLocalDescription(await pc.createOffer());
+  await gathered(pc, 1500);
+  return pc.localDescription.sdp;
+}
+
+async function startCast() {
+  const ctx = cast.framework.CastReceiverContext.getInstance();
+  ctx.addCustomMessageListener(NS, async e => {
+    const d = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
+    try {
+      if (d.type === 'ready') {
+        say('Verbinden met de camera…');
+        ctx.sendCustomMessage(NS, e.senderId, { type: 'offer', sdp: await makeOffer() });
+      } else if (d.type === 'answer' && pc) {
+        await pc.setRemoteDescription({ type: 'answer', sdp: d.sdp });
+      }
+    } catch (err) {
+      say('Fout: ' + err);
+    }
+  });
+  const options = new cast.framework.CastReceiverOptions();
+  options.disableIdleTimeout = true;
+  options.skipPlayersLoad = true;
+  options.customNamespaces = {};
+  options.customNamespaces[NS] = cast.framework.system.MessageType.JSON;
+  ctx.start(options);
+}
+
+async function startHttp() {
+  say('Verbinden met de camera…');
+  try {
+    const r = await fetch('/rtc/offer', { method: 'POST', body: await makeOffer() });
+    if (!r.ok) throw new Error('telefoon antwoordt ' + r.status);
+    await pc.setRemoteDescription({ type: 'answer', sdp: await r.text() });
+  } catch (err) {
+    say('Fout: ' + err);
+  }
+}
+
+if (onCast) {
+  const s = document.createElement('script');
+  s.src = 'https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js';
+  s.onload = startCast;
+  document.head.appendChild(s);
+} else {
+  startHttp();
+}
+</script>
+</body>
+</html>
